@@ -15,7 +15,7 @@ def main():
     logger.debug(f"Access token from args: {args.access_token}")
     # Run the async main function
     logger.debug("About to run server.main()")
-    asyncio.run(server.main(args.access_token))
+    asyncio.run(server.main())
     logger.debug("Server main() completed")
 
 if __name__ == "__main__":

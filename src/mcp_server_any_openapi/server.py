@@ -6,7 +6,6 @@ import numpy as np
 import faiss
 import os
 from urllib.parse import urlparse
-from sentence_transformers import SentenceTransformer
 from fastapi.openapi.utils import get_openapi
 from pydantic import BaseModel, create_model
 from fastapi import FastAPI
@@ -28,14 +27,25 @@ def extract_base_url(url: str) -> str:
 
 class EndpointSearcher:
     def __init__(self):
+        self.model = None
+        self.index = None
+        self.endpoints = []
+        self.use_fallback = False
+        
         # Try to use local model if exists, otherwise download from HuggingFace
         local_model_path = '/app/models/all-MiniLM-L6-v2'
         if os.path.exists(local_model_path):
             logger.info(f"Using local model from {local_model_path}")
-            self.model = SentenceTransformer(local_model_path)
+            try:
+                from sentence_transformers import SentenceTransformer
+                self.model = SentenceTransformer(local_model_path)
+            except Exception as e:
+                logger.warning(f"Failed to load local model: {e}, using fallback")
+                self.use_fallback = True
         else:
-            logger.info("Local model not found, downloading from HuggingFace")
-            self.model = SentenceTransformer('all-MiniLM-L6-v2')
+            logger.info("Local model not found, using fallback text search")
+            # 直接使用fallback，不尝试下载模型
+            self.use_fallback = True
         
         self.index = None
         self.endpoints = []
@@ -152,7 +162,7 @@ class EndpointSearcher:
         logger.info(f"Using API base URL: {self.base_url}")
         
         try:
-            response = requests.get(api_url)
+            response = requests.get(api_url, timeout=10)
             response.raise_for_status()
             openapi_spec = response.json()
             
@@ -172,8 +182,8 @@ class EndpointSearcher:
                         'operation': operation
                     })
 
-            # Create FAISS index
-            if self.endpoints:
+            # Create FAISS index only if model is available
+            if self.endpoints and not self.use_fallback:
                 # Create embeddings for full endpoint documents
                 documents = [ep['document'] for ep in self.endpoints]
                 embeddings = self.model.encode(documents)
@@ -182,6 +192,8 @@ class EndpointSearcher:
                 self.index = faiss.IndexFlatL2(dimension)
                 self.index.add(np.array(embeddings).astype('float32'))
                 logger.info(f"Successfully initialized FAISS index with {len(self.endpoints)} endpoints")
+            elif self.endpoints:
+                logger.info(f"Using fallback text search with {len(self.endpoints)} endpoints")
             else:
                 logger.warning("No endpoints found in OpenAPI spec")
 
@@ -191,6 +203,28 @@ class EndpointSearcher:
 
     def search(self, query: str, k: int = 3) -> List[Dict]:
         """Search for endpoints matching the query"""
+        if not self.endpoints:
+            return []
+
+        # Use fallback text search if model is not available
+        if self.use_fallback:
+            query_lower = query.lower()
+            results = []
+            for endpoint in self.endpoints:
+                doc_lower = endpoint['document'].lower()
+                # Simple keyword matching
+                score = 0
+                for word in query_lower.split():
+                    if word in doc_lower:
+                        score += doc_lower.count(word)
+                if score > 0:
+                    results.append((score, endpoint))
+            # Sort by score and return top k
+            results.sort(key=lambda x: x[0], reverse=True)
+            return [{'path': ep['path'], 'method': ep['method'], 'operation': ep['operation'], 'document': ep['document']} 
+                    for _, ep in results[:k]]
+        
+        # Use FAISS search if model is available
         if not self.index:
             return []
 
@@ -315,7 +349,8 @@ async def main():
                         url=url,
                         headers=headers,
                         params=query_params,
-                        json=body if body else None
+                        json=body if body else None,
+                        timeout=30
                     )
                     
                     # Try to parse response as JSON
